@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('pet', {
   onShakeDizzy: (cb) => ipcRenderer.on('shake-dizzy', (_e, d) => cb(d)),
   onFlingHold: (cb) => ipcRenderer.on('fling-hold', (_e, d) => cb(d)),
   sendMotions: (list) => ipcRenderer.send('motions', list),
+  sendDizzy: (v) => ipcRenderer.send('dizzy-state', !!v),
   openMenu: () => ipcRenderer.send('open-menu'),
   sendRects: (d) => ipcRenderer.send('ui-rects', d),
   sendPetBox: (b) => ipcRenderer.send('pet-box', b),

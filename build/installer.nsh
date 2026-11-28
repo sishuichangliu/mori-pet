@@ -15,7 +15,17 @@
   unPersonalDataDone:
 !macroend
 
-; 安装完成后把「使用提示.txt」从 resources 复制到安装目录根，让用户一眼能看到
+; 安装完成后：
+;   1) 把「使用提示.txt」从 resources 复制到安装目录根，让用户一眼能看到
+;   2) 重建快捷方式，统一带 --no-sandbox
+;      （部分机器 Chromium 沙箱初始化失败，不带这个参数会瞬间退出；沙箱开关在 JS 里来不及生效）
 !macro customInstall
   CopyFiles /SILENT "$INSTDIR\resources\使用提示.txt" "$INSTDIR\使用提示.txt"
+  CreateShortCut "$DESKTOP\${SHORTCUT_NAME}.lnk" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "--no-sandbox"
+  !ifdef MENU_FILENAME
+    CreateShortCut "$SMPROGRAMS\${MENU_FILENAME}\${SHORTCUT_NAME}.lnk" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "--no-sandbox"
+  !else
+    CreateShortCut "$SMPROGRAMS\${SHORTCUT_NAME}.lnk" "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "--no-sandbox"
+  !endif
 !macroend
+

@@ -369,6 +369,7 @@ let petOpacity = 1;
 let DRAG_SCALE = 1;
 let dragStart_unitScale = 1;   // 光标位移 -> 窗口位移 的换算系数（按 DPR 校准）
 let motionCatalog = [];
+let petDizzy = false;           // 渲染进程上报的眩晕状态（菜单里用来置灰表情项）
 let uiCanvas = null;
 let uiDialog = null;
 let petBox = null;             // 宠物可见包围盒（窗口内坐标），渲染进程上报
@@ -827,6 +828,10 @@ ipcMain.on('motions', (_e, list) => {
   logf('[menu] catalog received:', motionCatalog.length);
 });
 
+ipcMain.on('dizzy-state', (_e, v) => {
+  petDizzy = !!v;
+});
+
 // 读取打包进安装包的署名文件（开发态回退到仓库根目录）
 function attributionText() {
   const cands = [];
@@ -876,6 +881,8 @@ function petMenuTemplate() {
       label: titleOf[g] || g,
       submenu: groups.get(g).map(m => ({
         label: m.label,
+        // B：眩晕进行中，「表情/特殊」里除「眩晕」以外的项置灰，避免点了没反应
+        enabled: !(petDizzy && m.group === 'TapFace' && m.idx !== 1),
         click: () => { try { win.webContents.send('play-motion', m); } catch (e) { } }
       }))
     });

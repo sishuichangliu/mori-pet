@@ -1,6 +1,6 @@
 {
   "name": "mori-pet",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "morichan desktop pet (Electron + pixi-live2d-display)",
   "author": "sishuichangliu",

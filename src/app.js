@@ -177,7 +177,7 @@ window.addEventListener('error', (e) => log('window error:', e.message));
     log('pose reset');
   }
 
-  const rc = { dizzyUntil: 0, dizzyFade: 0, hold: 0, tail: 0, earDroop: 0, blush: 0, nextIdle: performance.now() + 15000 + Math.random() * 10000 };
+  const rc = { dizzyUntil: 0, dizzyFade: 0, holdUntil: 0, tail: 0, earDroop: 0, blush: 0, nextIdle: performance.now() + 15000 + Math.random() * 10000 };
   const st = {
     t: 0, star: 0, starSpin: 0, tear: 0, ear: 0,
     lastTouch: performance.now(),
@@ -221,11 +221,15 @@ window.addEventListener('error', (e) => log('window error:', e.message));
   let curMotion = null;     // { group, idx, priority, endAt }
   const motionQueue = [];   // 只排 1 条（序列动作，如「竖起 → 兴奋甩动」）
 
-  function startMotion(group, idx, prio, holdSec) {
-    try { model.motion(group, idx); } catch (e) { log('motion fail', e.message); return false; }
-    rc.hold = Math.max(rc.hold, holdSec);
-    curMotion = { group, idx, priority: prio, endAt: performance.now() + holdSec * 1000 };
-    log('motion play', group, idx, 'p' + prio, 'hold', holdSec);
+  function startMotion(group, idx, prio, holdSec, forceModel) {
+    // forceModel：用 Cubism 的 FORCE 优先级(3)播放，否则新动作会被当前动作排队，
+    // 出现「调度器以为换了动作、模型还在播旧的」——生气→眩晕冲突就是这么来的
+    try { model.motion(group, idx, forceModel ? 3 : undefined); } catch (e) { log('motion fail', e.message); return false; }
+    // 定格用墙钟：dt 会被 ticker 的 maxElapsedMS 截断，低帧率/后台降频时会严重滞后
+    const until = performance.now() + holdSec * 1000;
+    rc.holdUntil = Math.max(rc.holdUntil || 0, until);
+    curMotion = { group, idx, priority: prio, endAt: until };
+    log('motion play', group, idx, 'p' + prio, 'hold', holdSec, forceModel ? '(force)' : '');
     return true;
   }
 
@@ -233,11 +237,17 @@ window.addEventListener('error', (e) => log('window error:', e.message));
     const now = performance.now();
     const hold = holdSec || 2;
     const prio = (opts && opts.priority) || prioOf(group, idx);
+    // A：强制播放（无视优先级），用于「菜单点播把眩晕顶掉」
+    if (opts && opts.force) {
+      log('motion force', group, idx);
+      motionQueue.length = 0;
+      return startMotion(group, idx, prio, hold, true);
+    }
     if (curMotion && now < curMotion.endAt) {
       if (prio > curMotion.priority) {
         log('motion preempt', group, idx, 'p' + prio, '>', curMotion.priority);
         motionQueue.length = 0;
-        return startMotion(group, idx, prio, hold);
+        return startMotion(group, idx, prio, hold, true);
       }
       if (prio === curMotion.priority) {
         if (motionQueue.length === 0) {
@@ -264,6 +274,10 @@ window.addEventListener('error', (e) => log('window error:', e.message));
       const q = motionQueue.shift();
       log('motion dequeue', q.group, q.idx);
       startMotion(q.group, q.idx, q.prio, q.hold);
+    } else {
+      // 兜底（B）：动作按墙钟播完就复位，别等 rc.holdUntil 的 dt 倒计时
+      rc.holdUntil = 0;
+      resetPose();
     }
   }
   app.ticker.add(scheduleTick);
@@ -290,25 +304,140 @@ window.addEventListener('error', (e) => log('window error:', e.message));
   }
 
   // ---------------------------------------------------------------- 每帧参数
+  // B：启动时读每个动作的 motion3.json，记下它会驱动哪些参数；
+  //    环境层写参数时跳过这些，避免和动作抢同一个通道（摸耳朵时不再覆盖 ParamFoxear）
+  const motionParams = {};
+  async function loadMotionParams() {
+    try {
+      const url = cfg.modelUrl;
+      const base = url.slice(0, url.lastIndexOf('/') + 1);
+      const mj = await (await fetch(url)).json();
+      const groups = (mj.FileReferences && mj.FileReferences.Motions) || {};
+      for (const g of Object.keys(groups)) {
+        motionParams[g] = {};
+        const arr = groups[g] || [];
+        for (let i = 0; i < arr.length; i++) {
+          try {
+            const sub = await (await fetch(base + arr[i].File)).json();
+            motionParams[g][i] = new Set((sub.Curves || []).map(c => c.Id));
+          } catch (e) { motionParams[g][i] = new Set(); }
+        }
+      }
+      log('motion params loaded',
+        Object.keys(motionParams).map(g => g + ':' + Object.keys(motionParams[g]).length).join(','));
+    } catch (e) { log('motion params fail', e.message); }
+  }
+  setTimeout(loadMotionParams, 0);
+
+  function currentMotionParams() {
+    if (!curMotion) return null;
+    const g = motionParams[curMotion.group];
+    return (g && g[curMotion.idx]) || null;
+  }
+
+  // 环境层：呼吸 / 尾巴 / 耳朵微动 / 脸红 / 视线 / 星星 / 泪 / 眨眼
+  // 定格、眩晕时也照常跑，只跳过当前动作自己驱动的参数
+  function applyAmbient(dt, nowMs, skipEyes) {
+    const owned = currentMotionParams();
+    const w = (id, v) => {
+      if (skipEyes && id.indexOf('EYE') >= 0) return;
+      if (owned && owned.has(id)) return;
+      setP(id, v);
+    };
+    let tail;
+    if (rc.tail > 0) {
+      rc.tail = Math.max(0, rc.tail - dt / 1.4);
+      tail = Math.sin(st.t * 17) * 0.9 * rc.tail;
+    } else {
+      tail = 0.25 * Math.sin(st.t * 1.15) + 0.08 * Math.sin(st.t * 2.7);
+    }
+    w('ParamTail', clamp(tail, -1, 1));
+
+    const earIdle = 0.07 * Math.sin(st.t * 1.7);
+    let droop = 0;
+    if (rc.earDroop > 0) {
+      rc.earDroop = Math.max(0, rc.earDroop - dt / 1.8);
+      droop = -0.9 * rc.earDroop;
+    }
+    w('ParamFoxearL', clamp(earIdle + st.ear + droop, -1, 1));
+    w('ParamFoxearR', clamp(earIdle * 0.9 + st.ear * 0.95 + droop, -1, 1));
+    st.ear *= Math.max(0, 1 - dt * 2.4);
+
+    if (rc.blush > 0) rc.blush = Math.max(0, rc.blush - dt / 2.6);
+    w('PARAM_CHEEK', Math.min(1, rc.blush * 0.88));
+    w('PARAM_BREATH', 0.5 + 0.5 * Math.sin(st.t * (2 * Math.PI / 4.2)));
+
+    st.lookX += (st.lookTX - st.lookX) * Math.min(1, dt * 6);
+    st.lookY += (st.lookTY - st.lookY) * Math.min(1, dt * 6);
+    const gx = clamp(st.lookX + Math.sin(st.t * 0.45) * 0.12, -1, 1) * LOOK.xSign;
+    const gy = clamp(st.lookY, -1, 1) * LOOK.ySign;
+    w('PARAM_ANGLE_X', gx * LOOK.xGain);
+    w('PARAM_ANGLE_Y', gy * LOOK.yGain);
+    w('PARAM_EYE_BALL_X', gx * LOOK.ballGain);
+    w('PARAM_EYE_BALL_Y', gy * LOOK.ballGain * 0.9);
+    w('PARAM_BODY_ANGLE_X', gx * LOOK.bodyGain);
+
+    if (st.star > 0.001) {
+      st.star = Math.max(0, st.star - dt * 0.35);
+      w('ParamStar', st.star);
+      st.starSpin = (st.starSpin + dt * 1.6) % 1.6;
+      w('ParamStartRuning', st.starSpin);
+    } else {
+      w('ParamStar', 0);
+      w('ParamStartRuning', 0);
+    }
+
+    st.tear = 0;
+    w('ParamTear', 0);
+
+    if (summonT >= 0 && summonT < 1.05) {
+      w('PARAM_EYE_L_OPEN', 0);
+      w('PARAM_EYE_R_OPEN', 0);
+      return;
+    }
+    if (window.__noBlink) {
+      w('PARAM_EYE_L_OPEN', 1);
+      w('PARAM_EYE_R_OPEN', 1);
+      return;
+    }
+    if (st.blinkT < 0 && nowMs >= st.blinkAt) st.blinkT = 0;
+    let open = 1;
+    if (st.blinkT >= 0) {
+      st.blinkT += dt;
+      const T1 = 0.06, T2 = 0.10, T3 = 0.19;
+      if (st.blinkT < T1) open = 1 - st.blinkT / T1;
+      else if (st.blinkT < T2) open = 0;
+      else if (st.blinkT < T3) open = (st.blinkT - T2) / (T3 - T2);
+      else { open = 1; st.blinkT = -1; st.blinkAt = performance.now() + 2200 + Math.random() * 3800; }
+    }
+    w('PARAM_EYE_L_OPEN', open);
+    w('PARAM_EYE_R_OPEN', open);
+  }
+
   function applyParams(dt) {
+    // C：dt 限幅。后台降频/掉帧时 ticker 会给出很大的 delta，
+    // 直接累加会让特效和倒计时乱跳，夹到 50ms 以内
+    dt = Math.min(Math.max(Number(dt) || 0, 0), 0.05);
     st.t += dt;
+    const nowMs = performance.now();
 
     // 眩晕 = 星环 + 泪 + 脸红 + 闭眼（动作 TapFace[1]）
     // 时间由 dizzyUntil 控制：拖动中不断续期，松手后保留 1 秒
     if (rc.dizzyUntil > 0) {
-      const tNow = performance.now();
       let k;
-      if (tNow < rc.dizzyUntil) {
-        k = Math.min(1, (tNow - (rc.dizzyStart || tNow)) / 150);   // 淡入 0.15s
+      if (nowMs < rc.dizzyUntil) {
+        k = Math.min(1, (nowMs - (rc.dizzyStart || nowMs)) / 150);   // 淡入 0.15s
         rc.dizzyFade = 0;
       } else {
-        if (!rc.dizzyFade) rc.dizzyFade = tNow;
-        k = Math.max(0, 1 - (tNow - rc.dizzyFade) / 400);          // 淡出 0.4s
+        if (!rc.dizzyFade) rc.dizzyFade = nowMs;
+        k = Math.max(0, 1 - (nowMs - rc.dizzyFade) / 400);          // 淡出 0.4s
         if (k <= 0) {
           rc.dizzyUntil = 0;
           rc.dizzyFade = 0;
           rc.dizzyStart = 0;
+          if (window.pet.sendDizzy) window.pet.sendDizzy(false);   // B：眩晕结束，恢复菜单项
           resetPose();
+          applyAmbient(dt, nowMs, false);
           return;
         }
       }
@@ -320,16 +449,21 @@ window.addEventListener('error', (e) => log('window error:', e.message));
       setP('PARAM_CHEEK', 0.9 * k);
       setP('PARAM_EYE_L_OPEN', 0);
       setP('PARAM_EYE_R_OPEN', 0);
+      applyAmbient(dt, nowMs, true);   // 只跑动作没驱动的通道（呼吸/尾巴等）
       return;
     }
 
-    if (rc.hold > 0) {
-      rc.hold -= dt;
-      if (rc.hold <= 0) resetPose();
-      return;
+    // 定格判定用墙钟：动作播完就准时复位，不受帧率 / delta 截断影响
+    if (rc.holdUntil > 0) {
+      if (nowMs < rc.holdUntil) {
+        // A：定格期间环境层继续跑（呼吸/眨眼/尾巴），只跳过动作占用的参数
+        applyAmbient(dt, nowMs, false);
+        return;
+      }
+      rc.holdUntil = 0;
+      resetPose();
     }
 
-    const nowMs = performance.now();
     const idleFor = nowMs - st.lastTouch;
     if (idleFor > 15000 && nowMs >= rc.nextIdle) {
       const hourNow = new Date().getHours();
@@ -346,78 +480,11 @@ window.addEventListener('error', (e) => log('window error:', e.message));
         if (Math.random() < 0.35) sayLine('idle', 1);
       }
       rc.nextIdle = nowMs + 25000 + Math.random() * 25000;
+      applyAmbient(dt, nowMs, false);
       return;
     }
 
-    let tail;
-    if (rc.tail > 0) {
-      rc.tail = Math.max(0, rc.tail - dt / 1.4);
-      tail = Math.sin(st.t * 17) * 0.9 * rc.tail;
-    } else {
-      tail = 0.25 * Math.sin(st.t * 1.15) + 0.08 * Math.sin(st.t * 2.7);
-    }
-    setP('ParamTail', clamp(tail, -1, 1));
-
-    const earIdle = 0.07 * Math.sin(st.t * 1.7);
-    let droop = 0;
-    if (rc.earDroop > 0) {
-      rc.earDroop = Math.max(0, rc.earDroop - dt / 1.8);
-      droop = -0.9 * rc.earDroop;
-    }
-    setP('ParamFoxearL', clamp(earIdle + st.ear + droop, -1, 1));
-    setP('ParamFoxearR', clamp(earIdle * 0.9 + st.ear * 0.95 + droop, -1, 1));
-    st.ear *= Math.max(0, 1 - dt * 2.4);
-
-    if (rc.blush > 0) rc.blush = Math.max(0, rc.blush - dt / 2.6);
-    setP('PARAM_CHEEK', Math.min(1, rc.blush * 0.88));
-
-    setP('PARAM_BREATH', 0.5 + 0.5 * Math.sin(st.t * (2 * Math.PI / 4.2)));
-
-    st.lookX += (st.lookTX - st.lookX) * Math.min(1, dt * 6);
-    st.lookY += (st.lookTY - st.lookY) * Math.min(1, dt * 6);
-    const gx = clamp(st.lookX + Math.sin(st.t * 0.45) * 0.12, -1, 1) * LOOK.xSign;
-    const gy = clamp(st.lookY, -1, 1) * LOOK.ySign;
-    setP('PARAM_ANGLE_X', gx * LOOK.xGain);
-    setP('PARAM_ANGLE_Y', gy * LOOK.yGain);
-    setP('PARAM_EYE_BALL_X', gx * LOOK.ballGain);
-    setP('PARAM_EYE_BALL_Y', gy * LOOK.ballGain * 0.9);
-    setP('PARAM_BODY_ANGLE_X', gx * LOOK.bodyGain);
-
-    if (st.star > 0.001) {
-      st.star = Math.max(0, st.star - dt * 0.35);
-      setP('ParamStar', st.star);
-      st.starSpin = (st.starSpin + dt * 1.6) % 1.6;
-      setP('ParamStartRuning', st.starSpin);
-    } else {
-      setP('ParamStar', 0);
-      setP('ParamStartRuning', 0);
-    }
-
-    st.tear = 0;
-    setP('ParamTear', 0);
-
-    if (summonT >= 0 && summonT < 1.05) {
-      setP('PARAM_EYE_L_OPEN', 0);
-      setP('PARAM_EYE_R_OPEN', 0);
-      return;
-    }
-    if (window.__noBlink) {
-      setP('PARAM_EYE_L_OPEN', 1);
-      setP('PARAM_EYE_R_OPEN', 1);
-      return;
-    }
-    if (st.blinkT < 0 && nowMs >= st.blinkAt) st.blinkT = 0;
-    let open = 1;
-    if (st.blinkT >= 0) {
-      st.blinkT += dt;
-      const T1 = 0.06, T2 = 0.10, T3 = 0.19;
-      if (st.blinkT < T1) open = 1 - st.blinkT / T1;
-      else if (st.blinkT < T2) open = 0;
-      else if (st.blinkT < T3) open = (st.blinkT - T2) / (T3 - T2);
-      else { open = 1; st.blinkT = -1; st.blinkAt = performance.now() + 2200 + Math.random() * 3800; }
-    }
-    setP('PARAM_EYE_L_OPEN', open);
-    setP('PARAM_EYE_R_OPEN', open);
+    applyAmbient(dt, nowMs, false);
   }
 
   const mmu = im.motionManager;
@@ -676,7 +743,7 @@ window.addEventListener('error', (e) => log('window error:', e.message));
     else if (kind === 'head') { st.ear = 1.0; rc.blush = Math.max(rc.blush, 0.45); }
     else if (kind === 'body') { rc.earDroop = 1; }
     else if (kind === 'tail') { rc.tail = 1; rc.blush = 0.95; st.ear = 0.6; }
-    else if (kind === 'foot' || kind === 'leg') { st.ear = 0.9; rc.blush = Math.max(rc.blush, 0.75); rc.hold = Math.max(rc.hold, 0.2); }
+    else if (kind === 'foot' || kind === 'leg') { st.ear = 0.9; rc.blush = Math.max(rc.blush, 0.75); rc.holdUntil = Math.max(rc.holdUntil || 0, performance.now() + 200); }
     else if (kind === 'dizzy') {
       enterDizzy(DIZZY_DUR * 1000);
     }
@@ -690,8 +757,13 @@ window.addEventListener('error', (e) => log('window error:', e.message));
     rc.dizzyFade = 0;
     if (first) {
       rc.dizzyStart = performance.now();
-      // 眩晕优先级最高，走调度器抢占当前动作
-      playMotion('TapFace', 1, Math.max(1, holdMs / 1000), { priority: PRIO.dizzy });
+      // 先清掉上一个动作残留的表情：生气→眩晕时，眉毛/嘴会留在生气状态，
+      // 而眩晕块只覆盖眼睛/泪/脸红，看起来就是「星星 + 生气脸」
+      stopMotions();
+      for (const k in RESET_PARAMS) setP(k, RESET_PARAMS[k]);
+      // 眩晕优先级最高，走调度器抢占当前动作（FORCE 播放，避免被旧动作排队）
+      playMotion('TapFace', 1, Math.max(1, holdMs / 1000), { priority: PRIO.dizzy, force: true });
+      if (window.pet.sendDizzy) window.pet.sendDizzy(true);   // B：让菜单置灰表情项
       sayLine('dizzy', 2);
       log('dizzy on');
     }
@@ -867,15 +939,25 @@ window.addEventListener('error', (e) => log('window error:', e.message));
       if (!m) return;
       log('menu play', m.group, m.idx, m.label);
       bumpFPS();
-      rc.dizzyUntil = 0; rc.dizzyFade = 0;
+      const isDizzyItem = (m.group === 'TapFace' && m.idx === 1);
+      // A：菜单点播时，如果正卡着眩晕动作，强制接管（否则 p3 会被 p4 丢掉）
+      const dizzyMotionPlaying = !!(curMotion && curMotion.group === 'TapFace' && curMotion.idx === 1);
+      const hadDizzyState = rc.dizzyUntil > 0;
+      rc.dizzyUntil = 0; rc.dizzyFade = 0; rc.dizzyStart = 0;
+      if (hadDizzyState && window.pet.sendDizzy) window.pet.sendDizzy(false);
       st.ear = 0.7;
       rc.blush = Math.max(rc.blush, 0.3);
       st.lastTouch = performance.now();
-      if (m.group === 'TapFace' && m.idx === 1) {
+      if (isDizzyItem) {
         enterDizzy((m.dur || DIZZY_DUR) * 1000);
         return;
       }
-      playMotion(m.group, m.idx, (m.dur || 2) + 0.25);
+      if (dizzyMotionPlaying) {
+        log('menu beats dizzy');
+        playMotion(m.group, m.idx, (m.dur || 2) + 0.25, { force: true });
+      } else {
+        playMotion(m.group, m.idx, (m.dur || 2) + 0.25);
+      }
       rc.nextIdle = performance.now() + 25000 + Math.random() * 15000;
       sayLine('menu', 1);
     });

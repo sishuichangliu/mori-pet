@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>狐姬零 Live2D 查看器</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", system-ui, sans-serif; }
+  body { display: flex; background: #1b1b22; color: #eee; }
+
+  #side {
+    width: 300px; flex: 0 0 300px; padding: 14px; overflow-y: auto;
+    background: #24242e; border-right: 1px solid #333;
+  }
+  #stageWrap { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; }
+  #stage { background: #2b2b36; border-radius: 8px; overflow: hidden; position: relative; }
+
+  h1 { font-size: 15px; margin: 0 0 4px; font-weight: 600; }
+  .hint { font-size: 12px; color: #888; margin-bottom: 12px; line-height: 1.5; }
+
+  .model-item {
+    padding: 9px 10px; margin-bottom: 6px; border-radius: 6px; cursor: pointer;
+    background: #2e2e3a; border: 1px solid #383846; font-size: 13px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .model-item:hover { background: #383846; }
+  .model-item.active { background: #4a2f46; border-color: #b5527f; }
+  .tag { font-size: 11px; color: #999; }
+  .model-item.active .tag { color: #e6a8c4; }
+
+  .box { margin-top: 14px; padding-top: 12px; border-top: 1px solid #383846; }
+  label.row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; margin: 6px 0; color: #bbb; }
+  input[type=range] { width: 150px; }
+  button {
+    background: #3a3a48; color: #eee; border: 1px solid #4a4a5c; border-radius: 5px;
+    padding: 6px 10px; font-size: 12px; cursor: pointer; margin: 3px 3px 0 0;
+  }
+  button:hover { background: #47475a; }
+  #log { font-size: 11px; color: #888; margin-top: 10px; white-space: pre-wrap; line-height: 1.4; }
+  #sizeInfo { position: absolute; right: 10px; bottom: 8px; font-size: 11px; color: #666; }
+  .mo-item {
+    padding: 5px 8px; margin: 3px 0; border-radius: 4px; cursor: pointer;
+    background: #2e2e3a; font-size: 12px; color: #ccc;
+    display: flex; justify-content: space-between;
+  }
+  .mo-item:hover { background: #3b3b4a; color: #fff; }
+  .mo-item.playing { background: #4a2f46; color: #ffd0e2; }
+  .mo-group-title { font-size: 11px; color: #888; margin: 8px 0 2px; }
+</style>
+</head>
+<body>
+
+<div id="side">
+  <h1>狐姬零 · Live2D 查看器</h1>
+  <div class="hint">点击模型名切换。鼠标在右侧区域移动可看视线跟随。</div>
+  <div id="list"></div>
+
+  <div class="box">
+    <label class="row"><span>自动缩放</span><input type="checkbox" id="autoFit" checked></label>
+    <label class="row"><span>视线跟随</span><input type="checkbox" id="gaze" checked></label>
+    <label class="row"><span>物理</span><input type="checkbox" id="physics" checked></label>
+    <label class="row"><span>模型缩放</span><input type="range" id="zoom" min="50" max="200" value="100"></label>
+    <div>
+      <button id="btnBlink">眨眼</button>
+      <button id="btnReset">重置参数</button>
+      <button id="btnShot">截图</button>
+    </div>
+  </div>
+
+  <div class="box">
+    <label class="row"><span>动作组</span><span id="motionSum" class="tag"></span></label>
+    <div id="motionGroups" style="font-size:12px;color:#9cd;line-height:1.6;">（选中模型后显示）</div>
+    <div id="motionList" style="max-height:210px;overflow-y:auto;margin-top:6px;"></div>
+    <div>
+      <button id="btnStopMotion">停止动作</button>
+      <button id="btnResetPose">复位姿势</button>
+    </div>
+  </div>
+
+  <div class="box">
+    <label class="row"><span>参数</span><span id="paramCount" class="tag"></span></label>
+    <input type="range" id="paramSlider" min="0" max="100" value="50" style="width:100%">
+    <div id="paramName" style="font-size:12px;color:#9cd;margin-top:4px;">（选中模型后显示）</div>
+  </div>
+
+  <div id="log"></div>
+</div>
+
+<div id="stageWrap">
+  <div id="stage"></div>
+  <div id="sizeInfo"></div>
+</div>
+
+<!-- 需要从 D:\ 根目录起服务，路径才能这样写 -->
+<script src="/dsh/mori-pet/node_modules/live2dcubismcore/live2dcubismcore.min.js"></script>
+<script src="/dsh/mori-pet/node_modules/pixi.js/dist/browser/pixi.min.js"></script>
+<script src="/dsh/mori-pet/node_modules/pixi-live2d-display/dist/cubism4.min.js"></script>
+
+<script>
+const BASE = '/zyxgame/st/steamapps/common/FoxHimeZero/%E5%9B%BE/L2D/';
+
+const MODELS = [
+  { key: 'morichan', name: 'morichan', desc: '茉莉 · 常服（PARAM_ 风格）', tag: '32 动作',
+    url: '/zyxgame/st/steamapps/common/FoxHimeZero/%E5%9B%BE/L2D/morichan/morichan.pet.model3.json' },
+  { key: 'mori_miko',    name: 'mori_miko',    desc: '茉莉 · 巫女 A（43 参数）', tag: '85 动作' },
+  { key: 'mori_suit',    name: 'mori_suit',    desc: '茉莉 · 洋装（43 参数）',   tag: '85 动作' },
+  { key: 'mori_mikoc',   name: 'mori_mikoc',   desc: '茉莉 · 巫女 B（41 参数）', tag: '77 动作' },
+  { key: 'mori_mikocfs', name: 'mori_mikocfs', desc: '茉莉 · 巫女 C 2K',        tag: '77 动作' },
+  { key: 'ruri_miko',    name: 'ruri_miko',    desc: '琉璃 · 巫女（41 参数）',   tag: '77 动作' }
+];
+
+const logEl = document.getElementById('log');
+function log(...a) {
+  console.log(...a);
+  logEl.textContent = a.join(' ') + '\n' + logEl.textContent;
+  if (logEl.textContent.length > 4000) logEl.textContent = logEl.textContent.slice(0, 4000);
+}
+
+const stageEl = document.getElementById('stage');
+const sizeInfo = document.getElementById('sizeInfo');
+
+const app = new PIXI.Application({
+  backgroundAlpha: 0,
+  antialias: true,
+  autoDensity: true,
+  resolution: window.devicePixelRatio || 1,
+  width: 520,
+  height: 720
+});
+stageEl.appendChild(app.view);
+
+let model = null;
+let currentName = null;
+
+// ---------- 模型列表 ----------
+const listEl = document.getElementById('list');
+MODELS.forEach(m => {
+  const d = document.createElement('div');
+  d.className = 'model-item';
+  d.dataset.name = m.name;
+  d.innerHTML = `<span><b>${m.name}</b><br><span class="tag">${m.desc}</span></span><span class="tag">${m.tag}</span>`;
+  d.onclick = () => loadModel(m);
+  listEl.appendChild(d);
+});
+
+function markActive(name) {
+  [...listEl.children].forEach(el => el.classList.toggle('active', el.dataset.name === name));
+}
+
+// ---------- 加载 ----------
+async function loadModel(m) {
+  const url = m.url || ('/vm/' + m.key + '.model3.json');
+  log('loading', url);
+  try {
+    if (model) {
+      app.stage.removeChild(model);
+      model.destroy();
+      model = null;
+    }
+    model = await PIXI.live2d.Live2DModel.from(url, { autoInteract: false });
+    app.stage.addChild(model);
+    model.anchor.set(0.5, 1);
+    currentName = m.name;
+    markActive(m.name);
+    fitModel();
+    listParams();
+    log('ok', m.name, 'params=', paramIds.length);
+  } catch (e) {
+    log('FAILED', String(e));
+    alert('加载失败：' + e);
+  }
+}
+
+function fitModel() {
+  if (!model) return;
+  const auto = document.getElementById('autoFit').checked;
+  if (!auto) { model.scale.set(1); model.x = app.screen.width / 2; model.y = app.screen.height; return; }
+  model.scale.set(1);
+  const s = (app.screen.height * 0.98) / model.height;
+  model.scale.set(s);
+  model.x = app.screen.width / 2;
+  model.y = app.screen.height;
+  sizeInfo.textContent = `画布 ${app.screen.width}×${app.screen.height} · 缩放 ${(s * 100).toFixed(1)}%`;
+}
+
+// ---------- 参数 ----------
+let paramIds = [];
+let paramIdx = 0;
+function listParams() {
+  try {
+    paramIds = model.internalModel.coreModel._parameterIds || [];
+  } catch (e) {
+    paramIds = [];
+  }
+  document.getElementById('paramCount').textContent = paramIds.length + ' 个';
+  paramIdx = 0;
+  showParam();
+}
+
+function showParam() {
+  if (!paramIds.length) {
+    document.getElementById('paramName').textContent = '（无参数）';
+    return;
+  }
+  const id = paramIds[paramIdx];
+  let min = -1, max = 1;
+  try {
+    const cm = model.internalModel.coreModel;
+    min = cm.getParameterMinimumValueById(id);
+    max = cm.getParameterMaximumValueById(id);
+    const v = cm.getParameterValueById(id);
+    document.getElementById('paramSlider').value = Math.round(((v - min) / (max - min)) * 100);
+  } catch (e) { }
+  document.getElementById('paramName').textContent =
+    `[${paramIdx + 1}/${paramIds.length}] ${id}   (${min} ~ ${max})`;
+}
+
+document.getElementById('paramSlider').oninput = (e) => {
+  if (!paramIds.length) return;
+  const id = paramIds[paramIdx];
+  const cm = model.internalModel.coreModel;
+  try {
+    const min = cm.getParameterMinimumValueById(id);
+    const max = cm.getParameterMaximumValueById(id);
+    cm.setParameterValueById(id, min + (max - min) * (e.target.value / 100));
+  } catch (err) { }
+};
+
+// 双击参数名跳到下一个
+document.getElementById('paramName').ondblclick = () => {
+  if (!paramIds.length) return;
+  paramIdx = (paramIdx + 1) % paramIds.length;
+  showParam();
+};
+
+// ---------- 交互 ----------
+const gaze = document.getElementById('gaze');
+document.getElementById('stageWrap').addEventListener('mousemove', (ev) => {
+  if (!model || !gaze.checked) return;
+  const r = stageEl.getBoundingClientRect();
+  const x = ((ev.clientX - r.left) / r.width - 0.5) * 2;
+  const y = ((ev.clientY - r.top) / r.height - 0.55) * 2;
+  try {
+    const cm = model.internalModel.coreModel;
+    const has = id => paramIds.includes(id);
+    if (has('ParamAngleX')) {
+      cm.setParameterValueById('ParamAngleX', x * 25);
+      cm.setParameterValueById('ParamAngleY', -y * 20);
+      cm.setParameterValueById('ParamEyeBallX', x * 0.9);
+      cm.setParameterValueById('ParamEyeBallY', -y * 0.8);
+    }
+  } catch (e) { }
+});
+
+document.getElementById('autoFit').onchange = fitModel;
+document.getElementById('zoom').oninput = (e) => {
+  if (!model) return;
+  fitModel();
+  model.scale.set(model.scale.x * (Number(e.target.value) / 100));
+};
+
+document.getElementById('physics').onchange = (e) => {
+  if (!model) return;
+  try { model.internalModel.physics.reset(); } catch (err) { }
+  log('physics toggle 仅视觉提示，实际由 physics3 驱动');
+};
+
+document.getElementById('btnBlink').onclick = () => {
+  if (!model) return;
+  const cm = model.internalModel.coreModel;
+  try {
+    cm.setParameterValueById('ParamEyeLOpen', 0);
+    cm.setParameterValueById('ParamEyeROpen', 0);
+    setTimeout(() => {
+      cm.setParameterValueById('ParamEyeLOpen', 1);
+      cm.setParameterValueById('ParamEyeROpen', 1);
+    }, 140);
+  } catch (e) { log('blink fail'); }
+};
+
+document.getElementById('btnReset').onclick = () => {
+  if (!model) return;
+  const cm = model.internalModel.coreModel;
+  paramIds.forEach(id => {
+    try { cm.setParameterValueById(id, cm.getParameterDefaultValueById(id)); } catch (e) { }
+  });
+  log('参数已重置');
+};
+
+document.getElementById('btnShot').onclick = () => {
+  const a = document.createElement('a');
+  a.download = (currentName || 'model') + '.png';
+  a.href = app.view.toDataURL('image/png');
+  a.click();
+};
+
+// 键盘：左右切换参数
+window.addEventListener('keydown', (e) => {
+  if (!paramIds.length) return;
+  if (e.key === 'ArrowRight') { paramIdx = (paramIdx + 1) % paramIds.length; showParam(); }
+  if (e.key === 'ArrowLeft') { paramIdx = (paramIdx - 1 + paramIds.length) % paramIds.length; showParam(); }
+});
+
+
+// ---------- 动作 ----------
+let motionGroups = {};
+
+function readMotionGroups() {
+  motionGroups = {};
+  try {
+    const st = model.internalModel.settings || {};
+    const mo = st.motions || {};
+    Object.keys(mo).forEach(g => { motionGroups[g] = mo[g].length; });
+  } catch (e) { }
+}
+
+const GROUP_LABEL = {
+  face: '表情', eye: '眼睛', head: '头', ear: '狐耳',
+  tail: '尾巴', mtn: '身体', breath: '呼吸', hair: '头发'
+};
+
+function renderMotions() {
+  const box = document.getElementById('motionGroups');
+  const list = document.getElementById('motionList');
+  const sum = document.getElementById('motionSum');
+  list.innerHTML = '';
+  const keys = Object.keys(motionGroups);
+  if (!keys.length) {
+    box.textContent = '（这个模型没有动作组）';
+    sum.textContent = '';
+    return;
+  }
+  const total = keys.reduce((a, k) => a + motionGroups[k], 0);
+  sum.textContent = keys.length + ' 组 / ' + total + ' 个';
+  box.innerHTML = keys.map(k => `\`${k}\` ${GROUP_LABEL[k] || ''} ${motionGroups[k]}`).join('　');
+
+  keys.forEach(g => {
+    const t = document.createElement('div');
+    t.className = 'mo-group-title';
+    t.textContent = g;
+    list.appendChild(t);
+    const mo = model.internalModel.settings.motions[g] || [];
+    mo.forEach((item, i) => {
+      const d = document.createElement('div');
+      d.className = 'mo-item';
+      const file = (item.File || '').split('/').pop().replace('.motion3.json', '');
+      d.innerHTML = '<span>' + i + ' · ' + file + '</span><span class="tag">' + (item.Duration ? '' : '') + '</span>';
+      d.onclick = () => playMotion(g, i, d);
+      list.appendChild(d);
+    });
+  });
+}
+
+function playMotion(g, i, el) {
+  if (!model) return;
+  [...document.querySelectorAll('.mo-item')].forEach(x => x.classList.remove('playing'));
+  if (el) el.classList.add('playing');
+  try {
+    model.motion(g, i);
+    const item = (model.internalModel.settings.motions[g] || [])[i] || {};
+    log('play', g, i, (item.File || '').split('/').pop());
+  } catch (e) {
+    log('play fail', g, i, e.message);
+  }
+}
+
+document.getElementById('btnStopMotion').onclick = () => {
+  if (!model) return;
+  try {
+    model.internalModel.motionManager.stopAllMotions();
+    [...document.querySelectorAll('.mo-item')].forEach(x => x.classList.remove('playing'));
+    log('motions stopped');
+  } catch (e) { log('stop fail', e.message); }
+};
+
+document.getElementById('btnResetPose').onclick = () => {
+  document.getElementById('btnStopMotion').click();
+  if (!model) return;
+  const cm = model.internalModel.coreModel;
+  paramIds.forEach(id => {
+    try { cm.setParameterValueById(id, cm.getParameterDefaultValueById(id)); } catch (e) { }
+  });
+  log('pose reset');
+};
+
+// 载入后渲染动作面板
+const _origLoad = loadModel;
+loadModel = async function (m) {
+  await _origLoad(m);
+  readMotionGroups();
+  renderMotions();
+};
+
+// URL 参数：?model=mori_miko&motion=face:3   或 &motion=face
+(function autoTest() {
+  const q = new URLSearchParams(location.search);
+  const want = q.get('model');
+  const mo = q.get('motion');
+  if (!want) return;
+  const m = MODELS.find(x => x.key === want);
+  if (!m) return;
+  setTimeout(async () => {
+    await loadModel(m);
+    if (mo) {
+      const [g, i] = mo.split(':');
+      setTimeout(() => playMotion(g, Number(i || 0)), 1200);
+    }
+  }, 300);
+})();
+
+// 自动载入第一个
+if (!new URLSearchParams(location.search).get('model')) loadModel(MODELS[0]);
+log('viewer ready');
+</script>
+</body>
+</html>

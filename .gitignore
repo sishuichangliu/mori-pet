@@ -19,3 +19,6 @@ Thumbs.db
 
 # 构建缓存
 *.blockmap
+
+# 本地下载的发布产物（不进仓库）
+release-v1*/
